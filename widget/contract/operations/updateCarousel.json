@@ -27,6 +27,17 @@
       "required": true,
       "nullable": true,
       "minValue": 0,
+      "dialogOptions": {
+        "showIcon": true,
+        "imgLibOptions": {
+          "showIcons": true
+        },
+        "showTitle": true,
+        "hideActionText": false,
+        "allowNoAction": true,
+        "removePurchase": false,
+        "removePushNotifications": false
+      },
       "description": "The carousel's images, in order, each with its picture and what tapping it does. Replaces the current images; leave it empty to remove them all.",
       "sampleValue": [
         {

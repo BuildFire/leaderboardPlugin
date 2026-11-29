@@ -21,7 +21,7 @@
  *
  * `buildfire` is resolved as a global: in the widget/control hosts it comes from the injected SDK, and on the server the headless SDK provides it. `widgetContract`, `controlContract` and `frameId` are assigned as implicit globals for the same reason — the consumer reaches them without importing this file. The widget frame (widget/contract.html) and the server dispatch to widgetContract; the control panel's frame (control/contract.html) loads this same file and dispatches to controlContract.
  *
- * Every function is Node-style: callback(error, result), invoked exactly once, never with both error and result populated. Invalid input is reported through the callback rather than thrown synchronously.
+ * Every function is Node-style: callback(error, result), invoked exactly once, never with both error and result populated. Invalid input is reported through the callback rather than thrown synchronously, and every refusal is a contractError(CODES.<code>, message): the caller gets it as a ContractOperationInvokeError carrying that code.
  *
  * Every option a function reads here must be declared in that operation's `parameters` block, or a caller cannot pass it: the MCP server refuses any param the contract does not declare.
  */
@@ -64,6 +64,37 @@ const STRINGS = {
 };
 /* eslint-enable no-template-curly-in-string */
 
+// The codes a caller gets with a refusal (ContractOperationInvokeError.CODES in the SDK's buildfire.js). The literal
+// copy is for an older SDK without the class; its values never change.
+const CODES = (typeof ContractOperationInvokeError === 'function' && ContractOperationInvokeError.CODES) || {
+  NOT_FOUND: 'notFound',
+  VALIDATION: 'validation',
+  NOT_SUPPORTED: 'notSupported',
+  NOT_ALLOWED: 'notAllowed',
+  UNAUTHENTICATED: 'unauthenticated',
+  ALREADY_EXISTS: 'alreadyExists',
+  CONFLICT: 'conflict',
+  LIMIT_EXCEEDED: 'limitExceeded',
+  CANCELLED: 'cancelled',
+  TIMEOUT: 'timeout',
+  NOT_AVAILABLE: 'notAvailable',
+  NETWORK: 'network',
+  INTERNAL: 'internal',
+};
+
+/**
+ * A refusal, with the code the caller branches on. A ContractOperationInvokeError where the SDK has the class; on an older
+ * SDK (or a headless one without it) an Error carrying the same code, which a newer SDK on the caller's side still reads.
+ * @param {string} code - one of CODES
+ * @param {string} message - what was refused and why, naming the parameter or the text the caller passed
+ */
+const contractError = (code, message) => {
+  if (typeof ContractOperationInvokeError === 'function') return new ContractOperationInvokeError({ code, message });
+  const error = new Error(message);
+  error.code = code;
+  return error;
+};
+
 /**
  * Assert that every named option is a non-empty string.
  * @returns {boolean} true when valid; false when the callback has already fired.
@@ -74,12 +105,12 @@ const requireStringParams = (options, names, callback) => {
     throw new TypeError('callback must be a function');
   }
   if (options === null || typeof options !== 'object') {
-    callback(new Error('options must be an object'), undefined);
+    callback(contractError(CODES.VALIDATION, 'options must be an object'), undefined);
     return false;
   }
   const missing = names.find((name) => typeof options[name] !== 'string' || !options[name]);
   if (missing) {
-    callback(new Error(`Missing required parameter: ${missing}`), undefined);
+    callback(contractError(CODES.VALIDATION, `Missing required parameter: ${missing}`), undefined);
     return false;
   }
   return true;
@@ -181,18 +212,67 @@ const resolveUser = (value, callback) => {
     buildfire.auth.getUsersByEmail({ emails: [value] }, (error, answer) => {
       if (error) return callback(error, undefined);
       const found = usersFrom(answer).filter((user) => userIdOf(user));
-      if (!found.length) return callback(new Error(`No user with the email "${value}"`), undefined);
-      if (found.length > 1) return callback(new Error(`${found.length} users have the email "${value}"`), undefined);
+      if (!found.length) return callback(contractError(CODES.NOT_FOUND, `No user with the email "${value}"`), undefined);
+      if (found.length > 1) return callback(contractError(CODES.CONFLICT, `${found.length} users have the email "${value}"`), undefined);
       callback(null, withIds(found[0]));
     });
     return;
   }
   buildfire.auth.getUserProfile({ userId: value }, (error, user) => {
     if (error || !userIdOf(user)) {
-      return callback(new Error(`No user with the id "${value}"${error ? `: ${(error && error.message) || error}` : ''}`), undefined);
+      return callback(contractError(CODES.NOT_FOUND, `No user with the id "${value}"${error ? `: ${(error && error.message) || error}` : ''}`), undefined);
     }
     callback(null, withIds(user));
   });
+};
+
+// What each list type holds, for checking its entries and naming them in a message.
+const LIST_ENTRIES = {
+  user: { noun: 'app user', valid: (entry) => typeof entry === 'string' && !!entry.trim() }, // id or email
+  // An action item kept without its kind (no action field) was accepted before lists were checked, so it still is.
+  action: { noun: 'action item', valid: (entry) => !!entry && typeof entry === 'object' && !Array.isArray(entry) && (entry.action === undefined || typeof entry.action === 'string') },
+};
+
+// What the SDK's action dialog offers when a param leaves an option out; every action param declares all of them.
+const ACTION_DIALOG_DEFAULTS = { showIcon: true, allowNoAction: true, removePurchase: false, removePushNotifications: false };
+
+/**
+ * A user or action param, checked against its declared count. These types are declared and sent as lists, even for a single value. A single value on its own (a user id string, one action item object) is still accepted as a one-item list: callers written before the list rule send it that way, and they keep working while they move to lists. An action param's entries are also checked against its declared dialogOptions, as its picker would have offered them.
+ * @param {*} value - the param as passed
+ * @param {{ name: string, type: 'user'|'action', minValue: number, maxValue?: number, dialogOptions?: object }} declared - exactly as declared
+ * @returns {{ list?: Array, error?: string }}
+ */
+const readList = (value, {
+  name, type, minValue, maxValue, dialogOptions,
+}) => {
+  const { noun, valid } = LIST_ENTRIES[type];
+  let range = `at least ${minValue}`;
+  if (maxValue !== undefined) {
+    if (minValue === maxValue) range = `exactly ${minValue}`;
+    else range = minValue === 0 ? `up to ${maxValue}` : `${minValue} to ${maxValue}`;
+  }
+  // backward compatible: a single value is the older way of sending one entry
+  if (!Array.isArray(value)) value = (value === undefined || value === null || value === '') ? [] : [value];
+  if (value.length < minValue || (maxValue !== undefined && value.length > maxValue)) {
+    return { error: `${name} must hold ${range} ${noun}${maxValue === 1 ? '' : 's'}; got ${value.length}` };
+  }
+  if (!value.every(valid)) return { error: `${name} must contain only ${noun}s` };
+  if (type === 'action' && dialogOptions) {
+    const options = { ...ACTION_DIALOG_DEFAULTS, ...dialogOptions };
+    const refused = value.find((item) => (item.action === 'noAction' && !options.allowNoAction)
+      || (item.action === 'purchase' && options.removePurchase)
+      || (item.action === 'sendPushNotification' && options.removePushNotifications));
+    if (refused) return { error: `${name} does not allow a "${refused.action}" action item` };
+  }
+  return { list: value };
+};
+
+// As declared in plugin.contract.json: the actionItems sortable list of the settings tab, and the carousel editor of the content tab.
+const FEATURES_DIALOG = {
+  showIcon: true, imgLibOptions: { showIcons: true }, showTitle: false, hideActionText: false, allowNoAction: true, removePurchase: false, removePushNotifications: false,
+};
+const CAROUSEL_DIALOG = {
+  showIcon: true, imgLibOptions: { showIcons: true }, showTitle: true, hideActionText: false, allowNoAction: true, removePurchase: false, removePushNotifications: false,
 };
 
 /**
@@ -327,13 +407,17 @@ const logBoardScore = (tag, user, score, boardName, isNotifyingUser, callback) =
  */
 const readScoreChange = (options) => {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) return { error: 'options must be an object' };
-  if (typeof options.userId !== 'string' || !options.userId) return { error: 'Missing required parameter: userId' };
+  // One person: each user has a score of their own, and several at once is the batch's job.
+  const { list, error } = readList(options.userId, {
+    name: 'userId', type: 'user', minValue: 1, maxValue: 1,
+  });
+  if (error) return { error };
   if (options.score === undefined || options.score === null) return { error: 'Missing required parameter: score' };
   if (typeof options.score !== 'number' || !Number.isFinite(options.score)) return { error: 'score must be a number' };
   const logType = options.logType === undefined ? 'add' : options.logType;
   if (!LOG_TYPES.includes(logType)) return { error: `logType must be one of: ${LOG_TYPES.join(', ')}` };
   // The score dialog keeps whole points only: it parses what was typed with parseInt.
-  return { change: { userId: options.userId, points: parseInt(String(options.score), 10), logType } };
+  return { change: { userId: list[0], points: parseInt(String(options.score), 10), logType } };
 };
 
 /**
@@ -399,17 +483,18 @@ const applyScoreChange = (user, change, settings, callback) => {
 };
 
 /**
- * A list of action items, as the control panel's pickers save them: every entry an action item object, and the extra field each picker requires.
+ * A list of action items, as the control panel's pickers save them: every entry an action item object, and the extra field each picker requires. null empties it, as removing every entry does.
  * @returns {{ items?: object[], error?: string }}
  */
-const readActionList = (value, name, requiredField) => {
+const readActionList = (value, name, requiredField, dialogOptions) => {
   if (value === null) return { items: [] };
-  if (!Array.isArray(value)) return { error: `${name} must be a list of action items` };
-  const bad = value.findIndex((item) => item === null || typeof item !== 'object' || Array.isArray(item)
-    || typeof item[requiredField] !== 'string' || !item[requiredField]
-    || (item.action !== undefined && typeof item.action !== 'string'));
+  const { list, error } = readList(value, {
+    name, type: 'action', minValue: 0, dialogOptions,
+  });
+  if (error) return { error };
+  const bad = list.findIndex((item) => typeof item[requiredField] !== 'string' || !item[requiredField]);
   if (bad >= 0) return { error: `${name} entry ${bad} must be an action item with its ${requiredField}` };
-  return { items: value };
+  return { items: list };
 };
 
 widgetContract = {
@@ -425,19 +510,18 @@ widgetContract = {
   },
 
   /**
-   * hosts: widgetBackground, controlBackground, headlessSdk. Shows one of today's boards, best first, as the leaderboard drawer's tabs do (Scores.getScores): the overall board when no period is given. A board is one publicData record whose tag is computed from today's date, which is why this is a function rather than a declarative get. A user named by email is looked up first; an id filters directly. Uses only buildfire.publicData and buildfire.auth, the same in both frames and on the server; it only reads, so nothing about it needs to be watched: Background in both frames.
-   * @param {{ period?: string, userId?: string }} options
+   * hosts: widgetBackground, controlBackground, headlessSdk. Shows one of today's boards, best first, as the leaderboard drawer's tabs do (Scores.getScores): the overall board when no period is given. A board is one publicData record whose tag is computed from today's date, which is why this is a function rather than a declarative get. userId is a list of people (a single id or email, as callers sent it before, is one person): each email is looked up first, an id filters directly, and an empty list shows everyone. Uses only buildfire.publicData and buildfire.auth, the same in both frames and on the server; it only reads, so nothing about it needs to be watched: Background in both frames.
+   * @param {{ period?: string, userId?: string[]|string }} options
    * @param {function(Error=, object=)} callback - (error, { scores })
    */
   listScores(options, callback) {
     if (!requireStringParams(options, [], callback)) return;
     const period = options.period === undefined ? 'overall' : options.period;
-    if (!PERIODS.includes(period)) return callback(new Error(`period must be one of: ${PERIODS.join(', ')}`), undefined);
-    if (options.userId !== undefined && (typeof options.userId !== 'string' || !options.userId)) {
-      return callback(new Error('userId must be a user id or an email'), undefined);
-    }
+    if (!PERIODS.includes(period)) return callback(contractError(CODES.VALIDATION, `period must be one of: ${PERIODS.join(', ')}`), undefined);
+    const { list: named, error: listError } = readList(options.userId, { name: 'userId', type: 'user', minValue: 0 });
+    if (listError) return callback(contractError(CODES.VALIDATION, listError), undefined);
 
-    const list = (onlyUserId) => readBoard(currentBoardTags()[period], (error, topScores) => {
+    const list = (onlyUserIds) => readBoard(currentBoardTags()[period], (error, topScores) => {
       if (error) return callback(error, undefined);
       const pictureOf = (userId) => (typeof buildfire.auth.getUserPictureUrl === 'function' ? buildfire.auth.getUserPictureUrl({ userId }) : null);
       const scores = topScores
@@ -449,28 +533,28 @@ widgetContract = {
           imageUrl: pictureOf(userIdOf(entry.user)),
           createdOn: entry.createdOn,
         }))
-        .filter((entry) => !onlyUserId || entry.userId === onlyUserId);
+        .filter((entry) => !onlyUserIds.length || onlyUserIds.includes(entry.userId));
       callback(null, { scores });
     });
 
-    if (options.userId && options.userId.includes('@')) {
-      return resolveUser(options.userId, (error, user) => {
-        if (error) return callback(error, undefined);
-        list(user._id);
-      });
-    }
-    list(options.userId);
+    runAll(named.map((value) => (done) => {
+      if (!value.includes('@')) return done(null, value);
+      resolveUser(value, (error, user) => (error ? done(error, undefined) : done(null, user._id)));
+    }), (error, userIds) => {
+      if (error) return callback(error, undefined);
+      list(userIds);
+    });
   },
 
   /**
    * hosts: widgetBackground, controlBackground, headlessSdk. Adds points to a user's score on every board, or sets their score for today, on behalf of the app (applyScoreChange). The user is named by id or email and resolved first. Multi-step over the SDK: it reads the settings and today's four boards, then writes each board from what it read, which is why it is not a declarative operation. Uses only buildfire.datastore (read), buildfire.publicData and buildfire.auth, which behave the same in both frames and on the server. Background in both frames: in a frame it reaches nobody, since contract.html loads no push notification service; on a host that provides one, a rank change may notify the board's followers, which the dangerous flag puts before the app owner.
-   * @param {{ userId: string, score: number, logType?: string }} options
+   * @param {{ userId: string[]|string, score: number, logType?: string }} options - userId holds exactly one person; a single id or email, as callers sent it before, is that one person.
    * @param {function(Error=, object=)} callback - (error, the user's new totals)
    */
   updateUserScore(options, callback) {
     if (typeof callback !== 'function') throw new TypeError('callback must be a function');
     const { change, error } = readScoreChange(options);
-    if (error) return callback(new Error(error), undefined);
+    if (error) return callback(contractError(CODES.VALIDATION, error), undefined);
 
     resolveUser(change.userId, (userError, user) => {
       if (userError) return callback(userError, undefined);
@@ -482,15 +566,15 @@ widgetContract = {
   },
 
   /**
-   * hosts: widgetBackground, controlBackground, headlessSdk. usage: advanced (batches are never basic). The batch form of updateUserScore: checks every entry and finds every user before changing anything, refuses a user listed twice, then applies each entry in turn through applyScoreChange, so every user gets exactly what updateUserScore does. One at a time, since several entries write the same boards. A failed write is reported per entry; it does not stop the rest. Same hosts and reasons as updateUserScore.
-   * @param {{ scores: Array<{ userId: string, score: number, logType?: string }> }} options
+   * hosts: widgetBackground, controlBackground, headlessSdk. usage: advanced (batches are never basic). The batch form of updateUserScore: checks every entry and finds every user before changing anything, refuses a user listed twice, then applies each entry in turn through applyScoreChange, so every user gets exactly what updateUserScore does. One at a time, since several entries write the same boards. A failed write is reported per entry; it does not stop the rest. A person nothing matches fails the whole call with the code their lookup gave (notFound, or conflict for an email several users share). Same hosts and reasons as updateUserScore.
+   * @param {{ scores: Array<{ userId: string[]|string, score: number, logType?: string }> }} options
    * @param {function(Error=, object=)} callback - (error, { scores, succeeded, failed })
    */
   updateUserScoresAdvanced(options, callback) {
     if (typeof callback !== 'function') throw new TypeError('callback must be a function');
     const entries = options && options.scores;
     if (!Array.isArray(entries) || entries.length < 1 || entries.length > 50) {
-      return callback(new Error('scores must be a list of 1 to 50 entries'), undefined);
+      return callback(contractError(CODES.VALIDATION, 'scores must be a list of 1 to 50 entries'), undefined);
     }
 
     const changes = [];
@@ -500,15 +584,19 @@ widgetContract = {
       if (error) invalid.push(`entry ${index}: ${error}`);
       else changes[index] = change;
     });
-    if (invalid.length) return callback(new Error(`Invalid entries in scores: ${invalid.join('; ')}`), undefined);
+    if (invalid.length) return callback(contractError(CODES.VALIDATION, `Invalid entries in scores: ${invalid.join('; ')}`), undefined);
 
     const users = [];
     const unknown = [];
     let pending = changes.length;
     const applyAll = () => {
-      if (unknown.length) return callback(new Error(`Not found: ${unknown.join('; ')}`), undefined);
+      if (unknown.length) {
+        // the lookup's own code, from the first entry that failed
+        const first = unknown.reduce((a, b) => (a.index < b.index ? a : b));
+        return callback(contractError(first.code || CODES.NOT_FOUND, `Not found: ${unknown.sort((a, b) => a.index - b.index).map((entry) => entry.message).join('; ')}`), undefined);
+      }
       const ids = users.map((user) => user._id);
-      if (new Set(ids).size !== ids.length) return callback(new Error('The same user is listed more than once in scores'), undefined);
+      if (new Set(ids).size !== ids.length) return callback(contractError(CODES.VALIDATION, 'The same user is listed more than once in scores'), undefined);
 
       readSettings((settingsError, settings) => {
         if (settingsError) return callback(settingsError, undefined);
@@ -528,7 +616,7 @@ widgetContract = {
     };
     changes.forEach((change, index) => {
       resolveUser(change.userId, (userError, user) => {
-        if (userError) unknown.push(`entry ${index}: ${userError.message}`);
+        if (userError) unknown.push({ index, code: userError.code, message: `entry ${index}: ${userError.message}` });
         else users[index] = user;
         pending -= 1;
         if (!pending) applyAll();
@@ -572,7 +660,7 @@ widgetContract = {
 
   /**
    * hosts: controlBackground, headlessSdk. usage: basic. Changes the settings the way the settings tab does: only the settings passed change. Each notification checkbox adds its rank change to notificationsFrequency or takes it out, as the checkbox handlers do; features replaces the questionnaire list, each entry numbered by its position in order, as the feature list's add handler numbers them. The tab saves the whole Setting with datastore.save, so this reads, merges and saves through the same call, then sends the widget the 'settings' message, as the tab does. No widget host: app users must not change the owner's configuration. Background: it changes configuration, it does not publish to or contact anyone.
-   * @param {{ notifyOnDailyChange?: boolean, notifyOnWeeklyChange?: boolean, notifyOnMonthlyChange?: boolean, notifyOnOverallChange?: boolean, userEarnPoints?: string, calculateLoyaltyPoints?: boolean, features?: object[]|null }} options
+   * @param {{ notifyOnDailyChange?: boolean, notifyOnWeeklyChange?: boolean, notifyOnMonthlyChange?: boolean, notifyOnOverallChange?: boolean, userEarnPoints?: string, calculateLoyaltyPoints?: boolean, features?: object[]|object|null }} options - a single action item, as callers sent it before, is a one-item list.
    * @param {function(Error=, object=)} callback - (error, saved settings)
    */
   updateSettings(options, callback) {
@@ -586,21 +674,21 @@ widgetContract = {
     };
     const toggleNames = Object.keys(toggles).filter((name) => options[name] !== undefined);
     const wrongToggle = toggleNames.find((name) => typeof options[name] !== 'boolean');
-    if (wrongToggle) return callback(new Error(`${wrongToggle} must be true or false`), undefined);
+    if (wrongToggle) return callback(contractError(CODES.VALIDATION, `${wrongToggle} must be true or false`), undefined);
     if (options.calculateLoyaltyPoints !== undefined && typeof options.calculateLoyaltyPoints !== 'boolean') {
-      return callback(new Error('calculateLoyaltyPoints must be true or false'), undefined);
+      return callback(contractError(CODES.VALIDATION, 'calculateLoyaltyPoints must be true or false'), undefined);
     }
     if (options.userEarnPoints !== undefined && !EARN_POINTS.includes(options.userEarnPoints)) {
-      return callback(new Error(`userEarnPoints must be one of: ${EARN_POINTS.join(', ')}`), undefined);
+      return callback(contractError(CODES.VALIDATION, `userEarnPoints must be one of: ${EARN_POINTS.join(', ')}`), undefined);
     }
     let features;
     if (options.features !== undefined) {
-      const { items, error } = readActionList(options.features, 'features', 'instanceId');
-      if (error) return callback(new Error(error), undefined);
+      const { items, error } = readActionList(options.features, 'features', 'instanceId', FEATURES_DIALOG);
+      if (error) return callback(contractError(CODES.VALIDATION, error), undefined);
       features = items.map((item, index) => ({ ...item, order: index }));
     }
     if (!toggleNames.length && options.calculateLoyaltyPoints === undefined && options.userEarnPoints === undefined && !features) {
-      return callback(new Error('Pass at least one setting to change'), undefined);
+      return callback(contractError(CODES.VALIDATION, 'Pass at least one setting to change'), undefined);
     }
 
     readSettings((readError, settings) => {
@@ -649,14 +737,14 @@ widgetContract = {
 
   /**
    * hosts: controlBackground, headlessSdk. usage: basic. Replaces the carousel the way the content tab's carousel editor does after each add, delete, edit or reorder: the whole list saved with Carousels.save (the datastore's default tag), then the 'carousel' message to the widget. null or [] empties it, as deleting every image does. Carousel entries have no name or id of their own, so they are changed as one ordered list. No widget host: content belongs to the app owner. Background: an owner content edit, not a publication to watch.
-   * @param {{ carouselItems: object[]|null }} options
+   * @param {{ carouselItems: object[]|object|null }} options - a single action item, as callers sent it before, is a one-item list.
    * @param {function(Error=, object=)} callback - (error, { carouselItems })
    */
   updateCarousel(options, callback) {
     if (!requireStringParams(options, [], callback)) return;
-    if (options.carouselItems === undefined) return callback(new Error('Missing required parameter: carouselItems'), undefined);
-    const { items, error } = readActionList(options.carouselItems, 'carouselItems', 'iconUrl');
-    if (error) return callback(new Error(error), undefined);
+    if (options.carouselItems === undefined) return callback(contractError(CODES.VALIDATION, 'Missing required parameter: carouselItems'), undefined);
+    const { items, error } = readActionList(options.carouselItems, 'carouselItems', 'iconUrl', CAROUSEL_DIALOG);
+    if (error) return callback(contractError(CODES.VALIDATION, error), undefined);
 
     buildfire.datastore.save({ carouselItems: items }, (saveError) => {
       if (saveError) return callback(saveError, undefined);
@@ -672,9 +760,9 @@ widgetContract = {
    */
   updateDescription(options, callback) {
     if (!requireStringParams(options, [], callback)) return;
-    if (options.description === undefined) return callback(new Error('Missing required parameter: description'), undefined);
+    if (options.description === undefined) return callback(contractError(CODES.VALIDATION, 'Missing required parameter: description'), undefined);
     if (options.description !== null && typeof options.description !== 'string') {
-      return callback(new Error('description must be text, null or an empty string'), undefined);
+      return callback(contractError(CODES.VALIDATION, 'description must be text, null or an empty string'), undefined);
     }
     const content = options.description || '';
 
