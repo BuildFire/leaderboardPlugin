@@ -117,8 +117,11 @@
           "type": "user",
           "displayName": "User",
           "required": false,
-          "description": "Only show this person's place, by their id or email. Leave it out to show everyone.",
-          "sampleValue": "[user id]"
+          "minValue": 0,
+          "description": "Only show these people's places, by their id or email. Leave it out to show everyone.",
+          "sampleValue": [
+            "[user id]"
+          ]
         },
         "callback": {
           "type": "function",
@@ -202,8 +205,12 @@
           "type": "user",
           "displayName": "User",
           "required": true,
+          "minValue": 1,
+          "maxValue": 1,
           "description": "The person whose score changes, by their id or email.",
-          "sampleValue": "[user id]"
+          "sampleValue": [
+            "[user id]"
+          ]
         },
         "score": {
           "type": "number",
@@ -309,8 +316,12 @@
               "type": "user",
               "displayName": "User",
               "required": true,
+              "minValue": 1,
+              "maxValue": 1,
               "description": "The person whose score changes, by their id or email.",
-              "sampleValue": "[user id]"
+              "sampleValue": [
+                "[user id]"
+              ]
             },
             "score": {
               "type": "number",
@@ -340,12 +351,16 @@
           },
           "sampleValue": [
             {
-              "userId": "[user id]",
+              "userId": [
+                "[user id]"
+              ],
               "score": 10,
               "logType": "add"
             },
             {
-              "userId": "[user id]",
+              "userId": [
+                "[user id]"
+              ],
               "score": 25,
               "logType": "edit"
             }
@@ -622,6 +637,17 @@
           "required": false,
           "nullable": true,
           "minValue": 0,
+          "dialogOptions": {
+            "showIcon": true,
+            "imgLibOptions": {
+              "showIcons": true
+            },
+            "showTitle": false,
+            "hideActionText": false,
+            "allowNoAction": true,
+            "removePurchase": false,
+            "removePushNotifications": false
+          },
           "description": "The questionnaires people earn points from, in order, each opening that questionnaire. Replaces the current list; leave it out to keep it, or leave it empty to remove them all.",
           "sampleValue": [
             {
@@ -796,6 +822,17 @@
           "required": true,
           "nullable": true,
           "minValue": 0,
+          "dialogOptions": {
+            "showIcon": true,
+            "imgLibOptions": {
+              "showIcons": true
+            },
+            "showTitle": true,
+            "hideActionText": false,
+            "allowNoAction": true,
+            "removePurchase": false,
+            "removePushNotifications": false
+          },
           "description": "The carousel's images, in order, each with its picture and what tapping it does. Replaces the current images; leave it empty to remove them all.",
           "sampleValue": [
             {

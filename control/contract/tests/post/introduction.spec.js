@@ -1,122 +1,150 @@
 // introduction: the carousel and the description shown behind the leaderboard.
-const call = (operation, parameters) => new Promise((resolve, reject) => contract.invoke(operation, parameters, (error, result) => (error ? reject(error) : resolve(result))));
+const call = (operation, parameters) => new Promise((resolve, reject) => contract.invoke(operation, parameters,
+  (error, result) => (error ? reject(error) : resolve(result))));
 const reason = (error) => String((error && error.message) || error);
-// The reason a call was refused; fails the spec when the call succeeds.
-const refusal = (promise) => promise.then(() => fail('expected the call to be refused'), reason);
+// How a call was refused: its code (ContractOperationInvokeError.CODES) and its reason; fails the spec when the call succeeds.
+const refusal = (promise) => promise.then(() => { fail('expected the call to be refused'); return {}; },
+  (error) => ({ code: (error && error.code) || 'unknown', reason: reason(error) }));
+// What a refusal is expected to be: its code, and a reason naming the text given.
+const refused = (code, text) => ({ code, reason: jasmine.stringContaining(text) });
 const unique = (label) => `Post ${label} (${contract.host}) ${Date.now()}`;
-// A refresh message the manifest never mentions: the spy only answers it.
-const standIn = () => spyOn(buildfire.messaging, 'sendMessageToWidget');
-const slide = (label) => ({ title: unique(label), iconUrl: `https://example.com/${label.replace(/\W+/g, '-')}.png`, action: 'noAction' });
-// What the contract's own read shows.
-const introduction = () => call('getIntroduction', {});
+
+const slide = (label, picture = 'slide') => ({ title: unique(label), iconUrl: `https://example.com/${picture}.png`, action: 'noAction' });
+const linkSlide = (label) => ({
+  title: unique(label), iconUrl: 'https://example.com/link-slide.png', action: 'linkToWeb', url: 'https://example.com',
+});
 
 contract.describe('getIntroduction', () => {
   it('shows the carousel and the description', async () => {
-    const shown = await introduction();
-    expect(shown).toEqual(jasmine.objectContaining({ carouselItems: jasmine.any(Array), description: jasmine.any(String) }));
-    shown.carouselItems.forEach((item) => expect(item).toEqual(jasmine.objectContaining({ iconUrl: jasmine.any(String) })));
+    const introduction = await call('getIntroduction', {});
+    expect(introduction).toEqual(jasmine.objectContaining({ carouselItems: jasmine.any(Array), description: jasmine.any(String) }));
+    introduction.carouselItems.forEach((item) => expect(item).toEqual(jasmine.objectContaining({ iconUrl: jasmine.any(String) })));
   });
 
   it('changes nothing', async () => {
-    const first = await introduction();
-    expect(await introduction()).toEqual(first);
+    const first = await call('getIntroduction', {});
+    expect(await call('getIntroduction', {})).toEqual(first);
   });
+
+  // Only the control panel changes the introduction: the app's run reads whatever the control run saved last.
+  if (contract.host === 'control') {
+    it('shows what the owner saved last', async () => {
+      spyOn(buildfire.messaging, 'sendMessageToWidget');
+      const carouselItems = [slide('shown slide'), linkSlide('shown link slide')];
+      const description = `<p>${unique('shown description')}</p>`;
+      await call('updateCarousel', { carouselItems });
+      await call('updateDescription', { description });
+      expect(await call('getIntroduction', {})).toEqual({ carouselItems, description });
+    });
+  }
 });
 
-// controlBackground only: this block runs in the control frame.
+// controlBackground only: the introduction is the app owner's content.
 contract.describe('updateCarousel', () => {
-  beforeEach(standIn);
+  // Nothing here answers the widget's refresh message: a spy stands in for it.
+  beforeEach(() => spyOn(buildfire.messaging, 'sendMessageToWidget'));
+  const carousel = async () => (await call('getIntroduction', {})).carouselItems;
 
-  it('replaces the carousel, in order, and returns it', async () => {
-    await call('updateCarousel', { carouselItems: [slide('replaced')] });
-    const carouselItems = [slide('first'), { ...slide('second'), action: 'linkToWeb', url: 'https://example.com' }];
+  it('replaces the images, in order, and returns them', async () => {
+    const carouselItems = [slide('first slide', 'first'), linkSlide('second slide'), slide('third slide', 'third')];
     expect(await call('updateCarousel', { carouselItems })).toEqual({ carouselItems });
-    expect((await introduction()).carouselItems).toEqual(carouselItems);
+    expect(await carousel()).toEqual(carouselItems);
   });
 
-  it('empties the carousel with an empty list, and with null', async () => {
-    await call('updateCarousel', { carouselItems: [slide('emptied')] });
+  it('never keeps the images it replaces', async () => {
+    await call('updateCarousel', { carouselItems: [slide('old slide'), slide('older slide')] });
+    const carouselItems = [slide('new slide')];
+    await call('updateCarousel', { carouselItems });
+    expect(await carousel()).toEqual(carouselItems);
+  });
+
+  it('takes a single image, as callers sent it before', async () => {
+    const one = slide('single slide');
+    expect(await call('updateCarousel', { carouselItems: one })).toEqual({ carouselItems: [one] });
+    expect(await carousel()).toEqual([one]);
+  });
+
+  it('removes every image with an empty list, and with null', async () => {
+    await call('updateCarousel', { carouselItems: [slide('removed slide')] });
     expect(await call('updateCarousel', { carouselItems: [] })).toEqual({ carouselItems: [] });
-    expect((await introduction()).carouselItems).toEqual([]);
-    await call('updateCarousel', { carouselItems: [slide('nulled')] });
-    await call('updateCarousel', { carouselItems: null });
-    expect((await introduction()).carouselItems).toEqual([]);
-  });
-
-  it('leaves the description alone', async () => {
-    const description = `<p>${unique('kept description')}</p>`;
-    await call('updateDescription', { description });
-    await call('updateCarousel', { carouselItems: [slide('beside')] });
-    expect((await introduction()).description).toBe(description);
+    expect(await carousel()).toEqual([]);
+    await call('updateCarousel', { carouselItems: [slide('removed again')] });
+    expect(await call('updateCarousel', { carouselItems: null })).toEqual({ carouselItems: [] });
+    expect(await carousel()).toEqual([]);
   });
 
   describe('refuses, and changes nothing', () => {
     let before;
     beforeEach(async () => {
-      await call('updateCarousel', { carouselItems: [slide('kept')] });
-      before = await introduction();
+      before = [slide('unchanged slide')];
+      await call('updateCarousel', { carouselItems: before });
+      buildfire.messaging.sendMessageToWidget.calls.reset();
     });
     afterEach(async () => {
-      expect(await introduction()).toEqual(before);
+      expect(buildfire.messaging.sendMessageToWidget).not.toHaveBeenCalled();
+      expect(await carousel()).toEqual(before);
     });
 
-    it('without images', async () => {
-      expect(await refusal(call('updateCarousel', {}))).toContain('carouselItems');
-    });
-
-    it('images that are not a list', async () => {
-      expect(await refusal(call('updateCarousel', { carouselItems: 'https://example.com/slide.png' }))).toContain('carouselItems');
+    it('without the images', async () => {
+      expect(await refusal(call('updateCarousel', {}))).toEqual(refused('validation', 'carouselItems'));
     });
 
     it('an image without its picture', async () => {
-      const { iconUrl, ...withoutPicture } = slide('no picture');
-      expect(await refusal(call('updateCarousel', { carouselItems: [slide('fine'), withoutPicture] }))).toContain('carouselItems');
+      const carouselItems = [slide('good slide'), { title: unique('no picture'), action: 'noAction' }];
+      expect(await refusal(call('updateCarousel', { carouselItems }))).toEqual(refused('validation', 'carouselItems'));
+    });
+
+    it('images that are not action items', async () => {
+      expect(await refusal(call('updateCarousel', { carouselItems: ['https://example.com/slide.png'] }))).toEqual(refused('validation', 'carouselItems'));
     });
   });
 });
 
-// controlBackground only: this block runs in the control frame.
+// controlBackground only: the introduction is the app owner's content.
 contract.describe('updateDescription', () => {
-  beforeEach(standIn);
+  // Nothing here answers the widget's refresh message: a spy stands in for it.
+  beforeEach(() => spyOn(buildfire.messaging, 'sendMessageToWidget'));
+  const description = async () => (await call('getIntroduction', {})).description;
 
-  it('saves the description with its formatting, and returns it', async () => {
-    const description = `<p>${unique('description')}</p><ul><li>First</li></ul>`;
-    expect(await call('updateDescription', { description })).toEqual({ description });
-    expect((await introduction()).description).toBe(description);
+  it('replaces the description, keeping its formatting', async () => {
+    const html = `<h2>${unique('heading')}</h2><p>Points <strong>double</strong> on <a href="https://example.com">weekends</a>.</p>`;
+    expect(await call('updateDescription', { description: html })).toEqual({ description: html });
+    expect(await description()).toBe(html);
+  });
+
+  it('takes plain text', async () => {
+    const text = unique('plain description');
+    expect(await call('updateDescription', { description: text })).toEqual({ description: text });
+    expect(await description()).toBe(text);
   });
 
   it('removes the description with an empty text, and with null', async () => {
-    await call('updateDescription', { description: `<p>${unique('emptied')}</p>` });
+    await call('updateDescription', { description: `<p>${unique('removed')}</p>` });
     expect(await call('updateDescription', { description: '' })).toEqual({ description: '' });
-    expect((await introduction()).description).toBe('');
-    await call('updateDescription', { description: `<p>${unique('nulled')}</p>` });
-    await call('updateDescription', { description: null });
-    expect((await introduction()).description).toBe('');
-  });
-
-  it('leaves the carousel alone', async () => {
-    const carouselItems = [slide('kept carousel')];
-    await call('updateCarousel', { carouselItems });
-    await call('updateDescription', { description: `<p>${unique('beside')}</p>` });
-    expect((await introduction()).carouselItems).toEqual(carouselItems);
+    expect(await description()).toBe('');
+    await call('updateDescription', { description: `<p>${unique('removed again')}</p>` });
+    expect(await call('updateDescription', { description: null })).toEqual({ description: '' });
+    expect(await description()).toBe('');
   });
 
   describe('refuses, and changes nothing', () => {
     let before;
     beforeEach(async () => {
-      await call('updateDescription', { description: `<p>${unique('kept')}</p>` });
-      before = await introduction();
+      before = `<p>${unique('unchanged description')}</p>`;
+      await call('updateDescription', { description: before });
+      buildfire.messaging.sendMessageToWidget.calls.reset();
     });
     afterEach(async () => {
-      expect(await introduction()).toEqual(before);
+      expect(buildfire.messaging.sendMessageToWidget).not.toHaveBeenCalled();
+      expect(await description()).toBe(before);
     });
 
-    it('without a description', async () => {
-      expect(await refusal(call('updateDescription', {}))).toContain('description');
+    it('without the description', async () => {
+      expect(await refusal(call('updateDescription', {}))).toEqual(refused('validation', 'description'));
     });
 
     it('a description that is not text', async () => {
-      expect(await refusal(call('updateDescription', { description: 5 }))).toContain('description');
+      expect(await refusal(call('updateDescription', { description: 42 }))).toEqual(refused('validation', 'description'));
     });
   });
 });

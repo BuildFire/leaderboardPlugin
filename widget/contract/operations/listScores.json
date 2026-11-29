@@ -53,8 +53,11 @@
       "type": "user",
       "displayName": "User",
       "required": false,
-      "description": "Only show this person's place, by their id or email. Leave it out to show everyone.",
-      "sampleValue": "[user id]"
+      "minValue": 0,
+      "description": "Only show these people's places, by their id or email. Leave it out to show everyone.",
+      "sampleValue": [
+        "[user id]"
+      ]
     },
     "callback": {
       "type": "function",

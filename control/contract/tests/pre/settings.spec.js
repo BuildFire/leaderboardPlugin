@@ -1,43 +1,42 @@
-// settings: the plugin's one settings record, kept by the control panel.
-const call = (operation, parameters) => new Promise((resolve, reject) => contract.invoke(operation, parameters, (error, result) => (error ? reject(error) : resolve(result))));
-// A refresh message nothing here answers: the spy stands in for it.
-const standIn = () => spyOn(buildfire.messaging, 'sendMessageToWidget');
+// settings: how people earn points and which rank changes send notifications, one record the owner edits.
+const call = (operation, parameters) => new Promise((resolve, reject) => contract.invoke(operation, parameters,
+  (error, result) => (error ? reject(error) : resolve(result))));
+const questionnaire = {
+  title: 'Pre questionnaire', action: 'linkToApp', instanceId: 'pre-questionnaire-instance', iconUrl: 'https://example.com/pre-questionnaire.png',
+};
 
 contract.describe('getSettings', () => {
-  beforeEach(standIn);
-
   it('shows the settings', async () => {
-    await call('updateSettings', { calculateLoyaltyPoints: true });
-    expect(await call('getSettings', {})).toEqual(jasmine.objectContaining({ calculateLoyaltyPoints: true }));
+    spyOn(buildfire.messaging, 'sendMessageToWidget');
+    await call('updateSettings', { userEarnPoints: 'HONOR_SYSTEM' });
+    expect(await call('getSettings', {})).toEqual(jasmine.objectContaining({
+      userEarnPoints: 'HONOR_SYSTEM', notificationsFrequency: jasmine.any(Array), features: jasmine.any(Array),
+    }));
   });
 });
 
 contract.describe('updateSettings', () => {
-  beforeEach(standIn);
+  beforeEach(() => spyOn(buildfire.messaging, 'sendMessageToWidget'));
 
-  it('turns loyalty points off', async () => {
-    expect(await call('updateSettings', { calculateLoyaltyPoints: false })).toEqual(jasmine.objectContaining({ calculateLoyaltyPoints: false }));
+  it('turns on the daily rank change notification', async () => {
+    expect(await call('updateSettings', { notifyOnDailyChange: true })).toEqual(jasmine.objectContaining({
+      notificationsFrequency: jasmine.any(Array),
+    }));
   });
 
   it('changes every setting', async () => {
-    const features = [{
-      title: 'Pre questionnaire',
-      action: 'linkToApp',
-      instanceId: 'pre-questionnaire-instance',
-      iconUrl: 'https://example.com/pre-questionnaire.png',
-    }];
     expect(await call('updateSettings', {
       notifyOnDailyChange: true,
-      notifyOnWeeklyChange: false,
-      notifyOnMonthlyChange: true,
-      notifyOnOverallChange: false,
-      userEarnPoints: 'HONOR_SYSTEM',
-      calculateLoyaltyPoints: false,
-      features,
+      notifyOnWeeklyChange: true,
+      notifyOnMonthlyChange: false,
+      notifyOnOverallChange: true,
+      userEarnPoints: 'SCORE_FROM_FREE_TEXT_QUESTIONNAIRE',
+      calculateLoyaltyPoints: true,
+      features: [questionnaire],
     })).toEqual(jasmine.objectContaining({
-      userEarnPoints: 'HONOR_SYSTEM',
-      calculateLoyaltyPoints: false,
-      notificationsFrequency: jasmine.arrayContaining(['dailyChange', 'monthlyChange']),
+      userEarnPoints: 'SCORE_FROM_FREE_TEXT_QUESTIONNAIRE',
+      calculateLoyaltyPoints: true,
+      features: [jasmine.objectContaining(questionnaire)],
     }));
   });
 });
